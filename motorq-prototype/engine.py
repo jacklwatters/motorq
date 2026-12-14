@@ -238,9 +238,9 @@ def _pricing_blocker(net: _Network, key, a: Assumptions) -> str | None:
             if d[1] == key[1] and d != key and sd["row"].net_one_way_flow > 0
             and net.miles(key, d) <= a.max_redirect_miles]
     if not near:
-        return f"no surplus branch within {a.max_redirect_miles:g} miles"
+        return f"no surplus branch within {a.max_redirect_miles:g} mi"
     if all(net.rows[d]["pool"] <= 1e-9 for d in near):
-        return "nearby surplus returns already redirected to another shortage"
+        return "nearby surplus already redirected elsewhere"
     return None
 
 
@@ -344,7 +344,7 @@ def plan_rebalancing(fleet: pd.DataFrame, a: Assumptions | None = None) -> Plan:
         if blocker:
             notes[PRICING] = notes[HYBRID] = blocker
         if best[HAUL_ONLY] is None:
-            notes[HAUL_ONLY] = "no spare trucks left at any donor"
+            notes[HAUL_ONLY] = "no spare trucks at donors"
             notes.setdefault(HYBRID, notes[HAUL_ONLY])
         chosen = best[DO_NOTHING]
         for n in (HAUL_ONLY, PRICING, HYBRID):
@@ -386,11 +386,9 @@ def options_table(plan: Plan) -> pd.DataFrame:
         for n in (HAUL_ONLY, PRICING, HYBRID):
             o = d.options[n]
             r[f"net_{n}"] = round(o.net) if o is not None else None
-        reasons = {}
-        for n in (HAUL_ONLY, PRICING, HYBRID):
-            if d.options[n] is None and n in d.notes:
-                reasons.setdefault(d.notes[n], []).append(n)
-        r["not_available"] = "; ".join(f"{', '.join(ns)}: {why}" for why, ns in reasons.items())
+        # Haul + pricing is n/a whenever either part is, so only the two parts need a reason.
+        r["not_available"] = "; ".join(f"{n}: {d.notes[n]}" for n in (HAUL_ONLY, PRICING)
+                                       if d.options[n] is None and n in d.notes)
         recs.append(r)
     return pd.DataFrame(recs)
 

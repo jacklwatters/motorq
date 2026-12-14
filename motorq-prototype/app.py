@@ -117,24 +117,28 @@ else:
     st.info("Recommendation: **do nothing**. No branch is heading for a shortage.")
 
 if not opts.empty:
-    show = opts.rename(columns={
-        "truck_class": "class", "lost_days": "lost days", "value_at_risk": "at risk",
-        "net": "net (chosen)", "cost_per_recovered_day": "cost / recovered day",
-        f"net_{HAUL_ONLY}": "net: haul", f"net_{PRICING}": "net: pricing", f"net_{HYBRID}": "net: both",
-        "not_available": "why n/a"})
-    show.insert(5, "net: do nothing", 0)
+    options = {"do nothing": None, "haul": f"net_{HAUL_ONLY}", "pricing": f"net_{PRICING}",
+               "haul + pricing": f"net_{HYBRID}"}
+    show = pd.DataFrame({
+        "shortage": opts.branch + " " + opts.truck_class,
+        "at risk": opts.value_at_risk,
+        "recommended": opts.recommended,
+        "cost / recovered day": pd.to_numeric(opts.cost_per_recovered_day, errors="coerce"),
+        **{name: (0.0 if col is None else pd.to_numeric(opts[col], errors="coerce"))
+           for name, col in options.items()},
+        "why n/a": opts.not_available,
+    })
 
     def _highlight(r):
-        pick = {HAUL_ONLY: "net: haul", PRICING: "net: pricing", HYBRID: "net: both",
-                DO_NOTHING: "net: do nothing"}[r.recommended]
-        return ["background-color: rgba(46,160,67,0.25)" if c == pick else "" for c in r.index]
+        return ["background-color: rgba(46,160,67,0.25)" if c == r.recommended else "" for c in r.index]
 
     st.dataframe(show.style.apply(_highlight, axis=1).format(
-        {c: money for c in ["at risk", "net (chosen)", "net: do nothing", "net: haul", "net: pricing", "net: both"]}
-        | {"cost / recovered day": money, "lost days": "{:.1f}"}, na_rep="n/a"),
-        width="stretch", hide_index=True)
-    st.caption("Four options side by side for each shortage; the recommended one is highlighted. "
-               "'n/a' means the option is not feasible; 'why n/a' says why.")
+        {c: money for c in ["at risk", "cost / recovered day", *options]}, na_rep="n/a"),
+        width="stretch", hide_index=True,
+        column_config={"why n/a": st.column_config.TextColumn(width="large")})
+    st.caption("Net value of each option vs. doing nothing; the recommended one is highlighted. "
+               "'n/a' means the option is not feasible and 'why n/a' says why "
+               "(haul + pricing is n/a whenever either part is).")
 
 # ---------------------------------------------------------------- 3. why
 st.subheader("3. Why")
