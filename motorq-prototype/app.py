@@ -146,28 +146,32 @@ st.subheader("4. Who it affects")
 st.caption("Each branch's own numbers. A return incentive is a discount at the receiving branch; haul "
            "cost sits with HQ. The credit is an internal transfer: it changes who gets credit, "
            "not the company total.")
-fmt = {c: money for c in ["revenue_before", "revenue_after", "incentive_cost", "network_credit", "score_change"]}
-fmt |= {c: "{:.0f}" for c in ["lost_days_before", "lost_days_after", "trucks_hauled_out", "trucks_hauled_in"]}
 s_with = branch_scorecard(plan, network_credit=True)
 s_without = branch_scorecard(plan, network_credit=False)
 missing = sorted(set(fleet.branch_id) - set(s_with.branch_id))
-compare = s_without[["branch_id", "trucks_hauled_out", "score_change"]].rename(
-    columns={"score_change": "score change, no credit"}).merge(
-    s_with[["branch_id", "score_change"]].rename(columns={"score_change": "score change, with credit"}))
-k1, k2 = st.columns([3, 2])
-with k1:
-    shown = s_with if network_credit else s_without
-    st.markdown(f"**Scorecard {'with' if network_credit else 'without'} donor credit**")
-    st.dataframe(shown.style.format(fmt), width="stretch", hide_index=True)
-with k2:
-    st.markdown("**With vs. without credit**")
-    st.dataframe(compare.style.format({"score change, no credit": money, "score change, with credit": money,
-                                       "trucks_hauled_out": "{:.0f}"}), width="stretch", hide_index=True)
-    givers = compare[(compare.trucks_hauled_out > 0) | (compare["score change, with credit"] > 0)]
-    givers = givers[givers["score change, no credit"] <= 0]
-    if not givers.empty:
-        st.caption(f"Without a credit, {', '.join(givers.branch_id)} give up trucks or returns and get "
-                   f"nothing for it, so they have every reason to resist the plan.")
+card = pd.DataFrame({
+    "Branch": s_without.branch_id,
+    "Trucks out": s_without.trucks_hauled_out,
+    "Trucks in": s_without.trucks_hauled_in,
+    "Util. before": s_without.utilization_before,
+    "Util. after": s_without.utilization_after,
+    "Revenue change": s_without.revenue_after - s_without.revenue_before,
+    "Incentive cost": s_without.incentive_cost,
+    "Score, no credit": s_without.score_change,
+    "Score, with credit": s_with.score_change,
+})
+active = "Score, with credit" if network_credit else "Score, no credit"
+st.dataframe(
+    card.style.format({"Trucks out": "{:.0f}", "Trucks in": "{:.0f}", "Util. before": "{:.0%}",
+                       "Util. after": "{:.0%}", "Revenue change": money, "Incentive cost": money,
+                       "Score, no credit": money, "Score, with credit": money}, na_rep="n/a")
+    .apply(lambda c: ["font-weight: bold; background-color: rgba(46,160,67,0.15)"] * len(c), subset=[active]),
+    width="stretch", hide_index=True)
+givers = card[((card["Trucks out"] > 0) | (card["Score, with credit"] > card["Score, no credit"]))
+              & (card["Score, no credit"] <= 0)]
+if not givers.empty:
+    st.caption(f"Without a credit, {', '.join(givers.Branch)} give up trucks or returns and get nothing for "
+               f"it, so they have every reason to resist the plan. Highlighted column follows the sidebar toggle.")
 for b in missing:
     st.caption(f"{b}: not scored, data held for review.")
 

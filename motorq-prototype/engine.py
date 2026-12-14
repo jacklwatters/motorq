@@ -341,6 +341,7 @@ def plan_rebalancing(fleet: pd.DataFrame, a: Assumptions | None = None) -> Plan:
             idle_before=idle_days(b, s["demand"]), idle_after=idle_days(after, s["demand"]),
             served_before=float(np.minimum(b, s["demand"]).sum()),
             served_after=float(np.minimum(after, s["demand"]).sum()),
+            truck_days_before=float(b.sum()), truck_days_after=float(after.sum()),
         ))
     plan.rows = pd.DataFrame(out)
     return plan
@@ -367,7 +368,8 @@ def options_table(plan: Plan) -> pd.DataFrame:
 def branch_scorecard(plan: Plan, network_credit: bool) -> pd.DataFrame:
     """What the plan does to each branch's own numbers.
 
-    Revenue = rental days served x rental-day value. A return incentive is a discount at the
+    Revenue = rental days served x rental-day value. Utilization = rental days served / truck-days
+    on the lot, before and after the plan. A return incentive is a discount at the
     receiving branch, so it comes out of that branch's revenue. Haul cost sits with HQ.
     With network_credit, branches whose trucks were hauled or redirected away are credited
     credit_share of the value those trucks recovered, paid by the receiving branch: an internal
@@ -378,7 +380,14 @@ def branch_scorecard(plan: Plan, network_credit: bool) -> pd.DataFrame:
                             rev_after=lambda x: x.served_after * x.rental_day_value)
     sc = rows.groupby("branch_id", sort=False).agg(
         lost_days_before=("lost_before", "sum"), lost_days_after=("lost_after", "sum"),
-        revenue_before=("rev_before", "sum"), revenue_after=("rev_after", "sum")).reset_index()
+        revenue_before=("rev_before", "sum"), revenue_after=("rev_after", "sum"),
+        served_before=("served_before", "sum"), served_after=("served_after", "sum"),
+        truck_days_before=("truck_days_before", "sum"), truck_days_after=("truck_days_after", "sum"),
+    ).reset_index()
+    # Utilization = rental days served / truck-days on the lot. Giving away idle trucks raises it.
+    sc["utilization_before"] = (sc.served_before / sc.truck_days_before.where(sc.truck_days_before > 0))
+    sc["utilization_after"] = (sc.served_after / sc.truck_days_after.where(sc.truck_days_after > 0))
+    sc = sc.drop(columns=["served_before", "served_after", "truck_days_before", "truck_days_after"])
     for col in ("trucks_hauled_out", "trucks_hauled_in", "incentive_cost", "network_credit"):
         sc[col] = 0.0
     idx = {b: i for i, b in enumerate(sc.branch_id)}
@@ -400,7 +409,8 @@ def branch_scorecard(plan: Plan, network_credit: bool) -> pd.DataFrame:
                 sc.loc[idx[b], "network_credit"] += pot * w / total
             sc.loc[idx[o.target], "network_credit"] -= pot
     sc["score_change"] = (sc.revenue_after - sc.revenue_before - sc.incentive_cost + sc.network_credit)
-    return sc.round(1)
+    return sc.round(1).assign(utilization_before=sc.utilization_before.round(3),
+                              utilization_after=sc.utilization_after.round(3))
 
 
 if __name__ == "__main__":

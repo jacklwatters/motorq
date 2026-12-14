@@ -13,7 +13,7 @@ of cost, and shows what the plan does to each branch's own numbers.
 python3 -m venv .venv && source .venv/bin/activate
 pip install -r requirements.txt
 streamlit run app.py      # opens http://localhost:8501
-pytest -q                 # 24 tests
+pytest -q                 # 28 tests
 python engine.py          # plain-text plan for all four scenarios
 ```
 
@@ -86,7 +86,7 @@ Pick a scenario and adjust the assumptions in the sidebar. The page answers, in 
   changing them), answering "why this and not that?" in plain language, and pulling assumptions
   out of messy inputs (carrier invoices, branch notes) for a person to confirm. Not built in the
   time box. AI tools (Claude Code) were used to build the prototype.
-- **Tests (`tests/`):** 24 tests covering scenario behaviour, donor safety, no double-counting of
+- **Tests (`tests/`):** 28 tests covering scenario behaviour, donor safety, no double-counting of
   redirected returns, the arithmetic of every option, and the credit being an internal
   transfer. I checked the tests catch deliberately introduced bugs.
 

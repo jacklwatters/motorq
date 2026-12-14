@@ -149,5 +149,22 @@ def test_network_credit_is_an_internal_transfer():
     assert (donors.network_credit > 0).all()
 
 
+@pytest.mark.parametrize("scenario", SCENARIOS)
+def test_donor_utilization_does_not_fall(scenario):
+    """Giving away spare trucks (hauled or redirected) must not lower a donor's utilization:
+    it serves the same rental days from fewer truck-days."""
+    plan = _plan(scenario)
+    sc = branch_scorecard(plan, network_credit=False).set_index("branch_id")
+    targets = {d.branch_id for d in plan.actions}
+    donors = {b for d in plan.actions for b, *_ in d.chosen.haul_from}
+    donors |= {b for d in plan.actions for b in d.chosen.redirected_from}
+    donors -= targets
+    if scenario != "balanced":
+        assert donors, "scenario should have at least one donor"
+    for b in donors:
+        assert sc.loc[b, "utilization_after"] >= sc.loc[b, "utilization_before"] - 1e-9
+        assert sc.loc[b, "revenue_after"] == pytest.approx(sc.loc[b, "revenue_before"])
+
+
 def test_data_is_reproducible():
     assert make_fleet("chronic_drain").equals(make_fleet("chronic_drain"))
