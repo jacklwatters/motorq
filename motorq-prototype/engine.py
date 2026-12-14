@@ -1,136 +1,417 @@
 """Decision engine: deterministic, testable, no UI and no LLM in here.
 
-Question it answers: which vehicle moves between branches pay for themselves,
-and is doing nothing the better choice?
+Question it answers: for each branch x truck class heading for a shortage, which of
+  do nothing | haul | pricing | haul + pricing
+recovers the most rental-day value net of every cost, and what does each cost per
+recovered rental day?
 
-Method (greedy marginal value, explainable line by line):
-  For a move of one vehicle from branch A to branch B over the horizon:
-    gain  = P(B's demand exceeds its current fleet)     x B's daily rate x horizon days
-    loss  = P(A's demand exceeds its fleet minus one)   x A's daily rate x horizon days
-    net   = gain - loss - transfer cost
-  Demand is treated as normal around the forecast, with its stated error.
-  Repeatedly take the best move with net above the minimum, update fleets, stop
-  when nothing clears the bar. If nothing clears it, the answer is "do nothing".
+Model (mean-based, explainable line by line):
+  stock[0] = on_hand (+ any trucks arriving or leaving today)
+  stock[t] = max(0, stock[t-1] + net_one_way_flow + arrivals/departures on day t)
+  lost rental days = sum over days of max(0, demand - stock)
+  idle truck days  = sum over days of max(0, stock - demand)
+
+  Haul k trucks: taken today from the nearest donors that stay above demand on every day
+    of the horizon (so a donor is never made short); they arrive after the class lead time.
+  Pricing at incentive $i per one-way return to the short branch:
+    redirect_rate = min(max_redirect, elasticity * i)
+    redirected trucks/day = redirect_rate * one-way returns landing at SURPLUS branches
+    (same class); effect starts on pricing_start_day.
+    incentive cost = i * redirected/day * active days
+                   + leakage: i * returns that would have come here anyway * active days
+  net = recovered days * rental-day value - haul cost - incentive cost
+        - value of any rental days lost at donor or surplus branches
+  "Do nothing" is the net 0 baseline; an option must beat it by min_net_value.
+
+Imbalances compete for the same donor trucks and redirect pool: they are decided in order
+of value at risk, and each decision is applied before the next one is evaluated.
 """
 from __future__ import annotations
 
 import math
 from dataclasses import dataclass, field
 
+import numpy as np
 import pandas as pd
 
-from data import transfer_cost
+from data import HAUL, daily_demand_series, haul_cost
+
+DO_NOTHING, HAUL_ONLY, PRICING, HYBRID = "do nothing", "haul", "pricing", "haul + pricing"
+OPTION_NAMES = [DO_NOTHING, HAUL_ONLY, PRICING, HYBRID]
+REQUIRED = ["on_hand", "daily_demand", "net_one_way_flow", "one_way_volume_out", "rental_day_value"]
 
 
 @dataclass
 class Assumptions:
-    horizon_days: int = 7
-    min_net_per_move: float = 50.0      # don't bother below this ($)
-    max_moves: int = 40                 # operational capacity for transfers
-    forecast_trust: float = 1.0         # >1 widens uncertainty (less trust in forecasts)
-    per_km_cost: float = 1.6
-    fixed_move_cost: float = 45.0
+    horizon_days: int = 14
+    elasticity_per_dollar: float = 0.01   # share of one-way renters redirected per $ of incentive
+    max_redirect_rate: float = 0.40       # cap: most renters go where they need to go
+    incentive_levels: tuple = (0, 10, 20, 30, 40)
+    max_incentive: float = 40.0
+    pricing_start_day: int = 2            # time to publish the price and for renters to react
+    min_net_value: float = 0.0            # an option must beat doing nothing by at least this
+    rental_day_value: dict | None = None  # override per class, e.g. {"box": 120}
+    haul: dict | None = None              # override data.HAUL
+    credit_share: float = 0.5             # share of recovered value credited to source branches
 
 
 @dataclass
-class Move:
-    from_id: str
-    to_id: str
-    gain: float
-    loss: float
-    cost: float
+class Option:
+    name: str
+    truck_class: str
+    target: str
+    value_per_day: float
+    haul_from: list = field(default_factory=list)     # [(branch, trucks, miles, cost)]
+    lead_days: int = 0
+    incentive: float = 0.0
+    redirect_rate: float = 0.0
+    redirected_from: dict = field(default_factory=dict)  # branch -> trucks/day
+    recovered_days: float = 0.0
+    haul_cost: float = 0.0
+    redirect_paid: float = 0.0
+    leakage: float = 0.0
+    side_effect_days: float = 0.0
+    _delta: object = field(default=None, repr=False)   # target's per-day changes, for _apply
+    _side: dict = field(default_factory=dict, repr=False)  # donor/surplus branch changes
+
+    @property
+    def trucks_hauled(self) -> int:
+        return sum(k for _, k, _, _ in self.haul_from)
+
+    @property
+    def redirected_per_day(self) -> float:
+        return sum(self.redirected_from.values())
+
+    @property
+    def incentive_cost(self) -> float:
+        return self.redirect_paid + self.leakage
+
+    @property
+    def total_cost(self) -> float:
+        return self.haul_cost + self.incentive_cost
+
+    @property
+    def recovered_value(self) -> float:
+        return self.recovered_days * self.value_per_day
+
+    @property
+    def side_effect_value(self) -> float:
+        return self.side_effect_days * self.value_per_day
 
     @property
     def net(self) -> float:
-        return self.gain - self.loss - self.cost
+        return self.recovered_value - self.total_cost - self.side_effect_value
+
+    @property
+    def cost_per_recovered_day(self) -> float | None:
+        return self.total_cost / self.recovered_days if self.recovered_days > 1e-9 else None
 
     def reason(self) -> str:
-        return (
-            f"Expected ${self.gain:,.0f} more revenue at {self.to_id}, "
-            f"${self.loss:,.0f} given up at {self.from_id}, "
-            f"${self.cost:,.0f} to move: net ${self.net:,.0f}"
-        )
+        if self.name == DO_NOTHING:
+            return "Do nothing: no option recovers more value than it costs."
+        parts = []
+        if self.haul_from:
+            src = ", ".join(f"{k} from {b} ({mi:.0f} mi)" for b, k, mi, _ in self.haul_from)
+            parts.append(f"haul {self.trucks_hauled} {self.truck_class} ({src}) for "
+                         f"${self.haul_cost:,.0f}, arriving day {self.lead_days}")
+        if self.incentive > 0:
+            src = "/".join(self.redirected_from) or "nowhere"
+            parts.append(f"${self.incentive:.0f} return incentive redirects "
+                         f"{self.redirected_per_day:.2f} trucks/day from {src} "
+                         f"(${self.redirect_paid:,.0f} paid, plus ${self.leakage:,.0f} leakage "
+                         f"to renters who would have returned here anyway)")
+        cpd = self.cost_per_recovered_day
+        side = f" - ${self.side_effect_value:,.0f} lost elsewhere" if self.side_effect_days > 1e-9 else ""
+        return (f"{self.name.capitalize()}: " + "; ".join(parts) + ". "
+                f"Recovers {self.recovered_days:.1f} rental days x ${self.value_per_day:,.0f} = "
+                f"${self.recovered_value:,.0f}, minus ${self.total_cost:,.0f} cost{side} = "
+                f"net ${self.net:,.0f} vs doing nothing"
+                + (f" (${cpd:,.0f} per recovered day)." if cpd is not None else "."))
+
+
+@dataclass
+class Decision:
+    branch_id: str
+    truck_class: str
+    lost_days: float          # baseline, under the network state when decided
+    value_at_risk: float
+    options: dict             # option name -> best Option of that type (or None)
+    chosen: Option
 
 
 @dataclass
 class Plan:
-    moves: list[Move] = field(default_factory=list)
-    excluded: list[str] = field(default_factory=list)   # branches skipped and why
+    decisions: list = field(default_factory=list)
+    excluded: list = field(default_factory=list)   # human-readable flags
+    rows: pd.DataFrame | None = None               # per branch x class, before and after
+    assumptions: Assumptions | None = None
+
+    @property
+    def actions(self) -> list:
+        return [d for d in self.decisions if d.chosen.name != DO_NOTHING]
 
     @property
     def total_net(self) -> float:
-        return sum(m.net for m in self.moves)
+        return sum(d.chosen.net for d in self.decisions)
 
 
-def _p_demand_exceeds(fleet: float, mean: float, sd: float) -> float:
-    """P(demand > fleet) for demand ~ Normal(mean, sd)."""
-    if sd <= 0:
-        return 1.0 if mean > fleet else 0.0
-    z = (fleet - mean) / sd
-    return 0.5 * math.erfc(z / math.sqrt(2))
+# ---------------------------------------------------------------- projection
+
+def project(stock: float, demand, flow: float, horizon: int = 14, delta=None) -> np.ndarray:
+    """Daily stock path. demand may be a number or a per-day array; delta = trucks added (+)
+    or removed (-) at the start of each day."""
+    demand = np.broadcast_to(np.asarray(demand, dtype=float), (horizon,))
+    delta = np.zeros(horizon) if delta is None else np.asarray(delta, dtype=float)
+    path = np.empty(horizon)
+    cur = max(0.0, stock + delta[0])
+    path[0] = cur
+    for t in range(1, horizon):
+        cur = max(0.0, cur + flow + delta[t])
+        path[t] = cur
+    return path
 
 
-def plan_moves(branches: pd.DataFrame, a: Assumptions | None = None) -> Plan:
-    a = a or Assumptions()
-    plan = Plan()
+def lost_days(path: np.ndarray, demand) -> float:
+    return float(np.maximum(0.0, np.asarray(demand) - path).sum())
 
-    usable = branches.copy()
-    bad = usable["forecast_daily_demand"].isna() | (usable["fleet"] <= 0)
-    for _, r in usable[bad].iterrows():
-        plan.excluded.append(f"{r.branch_id}: missing or invalid forecast, held as-is for human review")
-    usable = usable[~bad].reset_index(drop=True)
 
-    fleet = dict(zip(usable.branch_id, usable.fleet.astype(int)))
-    rows = {r.branch_id: r for _, r in usable.iterrows()}
+def idle_days(path: np.ndarray, demand) -> float:
+    return float(np.maximum(0.0, path - np.asarray(demand)).sum())
 
-    def sd(r) -> float:
-        return r.forecast_daily_demand * r.forecast_error_pct * a.forecast_trust
 
-    for _ in range(a.max_moves):
-        best: Move | None = None
-        for src, rs in rows.items():
-            if fleet[src] <= 1:
+# ---------------------------------------------------------------- planning
+
+class _Network:
+    """Valid rows plus the changes decided so far (per-day deltas, remaining redirect pool)."""
+
+    def __init__(self, fleet: pd.DataFrame, a: Assumptions):
+        self.h = a.horizon_days
+        self.rows = {}
+        for _, r in fleet.iterrows():
+            key = (r.branch_id, r.truck_class)
+            value = (a.rental_day_value or {}).get(r.truck_class, r.rental_day_value)
+            self.rows[key] = dict(
+                row=r, value=float(value), demand=daily_demand_series(r, self.h),
+                delta=np.zeros(self.h),
+                inflow=float(r.one_way_volume_out + r.net_one_way_flow),
+            )
+            self.rows[key]["pool"] = self.rows[key]["inflow"] if r.net_one_way_flow > 0 else 0.0
+
+    def path(self, key, delta=None) -> np.ndarray:
+        s = self.rows[key]
+        d = s["delta"] if delta is None else delta
+        return project(float(s["row"].on_hand), s["demand"], float(s["row"].net_one_way_flow), self.h, d)
+
+    def lost(self, key, delta=None) -> float:
+        return lost_days(self.path(key, delta), self.rows[key]["demand"])
+
+    def spare(self, key) -> int:
+        """Trucks that can leave today without the branch going short on any day."""
+        s = self.rows[key]
+        return max(0, math.floor(float(np.min(self.path(key) - s["demand"])) + 1e-9))
+
+    def miles(self, a, b) -> float:
+        ra, rb = self.rows[a]["row"], self.rows[b]["row"]
+        return float(math.hypot(ra.x_miles - rb.x_miles, ra.y_miles - rb.y_miles))
+
+
+def _validate(fleet: pd.DataFrame) -> tuple[pd.DataFrame, list]:
+    bad = fleet[REQUIRED].isna().any(axis=1)
+    bad |= fleet.on_hand < 0
+    bad |= fleet.daily_demand < 0
+    bad |= (fleet.one_way_volume_out + fleet.net_one_way_flow) < 0
+    flags = []
+    for _, r in fleet[bad].iterrows():
+        missing = [c for c in REQUIRED if pd.isna(r[c])]
+        why = f"missing {', '.join(missing)}" if missing else "inconsistent values"
+        flags.append(f"{r.branch_id} {r.truck_class}: {why}. Not planned, not used as a donor; "
+                     f"held for human review.")
+    return fleet[~bad].reset_index(drop=True), flags
+
+
+def _evaluate(net: _Network, key, k: int, incentive: float, a: Assumptions, haul: dict) -> Option | None:
+    branch, cls = key
+    s = net.rows[key]
+    h = net.h
+    opt = Option(name="", truck_class=cls, target=branch, value_per_day=s["value"], incentive=incentive)
+    delta = s["delta"].copy()
+    side_before, side_deltas = {}, {}
+
+    # Haul: nearest donors first, each only up to its spare trucks.
+    if k > 0:
+        donors = sorted((d for d in net.rows if d[1] == cls and d != key),
+                        key=lambda d: net.miles(key, d))
+        need = k
+        for d in donors:
+            take = min(need, net.spare(d))
+            if take <= 0:
                 continue
-            loss = _p_demand_exceeds(fleet[src] - 1, rs.forecast_daily_demand, sd(rs)) \
-                * rs.rate_per_day * a.horizon_days
-            for dst, rd in rows.items():
-                if dst == src:
+            mi = net.miles(key, d)
+            cost, lead = haul_cost(cls, mi, take, haul)
+            opt.haul_from.append((d[0], take, mi, cost))
+            opt.haul_cost += cost
+            opt.lead_days = max(opt.lead_days, lead)
+            dd = net.rows[d]["delta"].copy()
+            dd[0] -= take
+            side_deltas[d] = dd
+            need -= take
+            if need == 0:
+                break
+        if need > 0:
+            return None  # not enough spare trucks in the network for k
+        if opt.lead_days < h:
+            delta[opt.lead_days] += k
+
+    # Pricing: redirect a share of one-way returns that would land at surplus branches.
+    start = min(a.pricing_start_day, h)
+    active = h - start
+    if incentive > 0 and active > 0:
+        opt.redirect_rate = min(a.max_redirect_rate, a.elasticity_per_dollar * incentive)
+        for d, sd in net.rows.items():
+            if d[1] != cls or d == key or sd["pool"] <= 0:
+                continue
+            per_day = opt.redirect_rate * sd["pool"]
+            opt.redirected_from[d[0]] = per_day
+            dd = side_deltas.get(d, sd["delta"].copy())
+            dd[start:] -= per_day
+            side_deltas[d] = dd
+        delta[start:] += opt.redirected_per_day
+        opt.redirect_paid = incentive * opt.redirected_per_day * active
+        opt.leakage = incentive * max(0.0, s["inflow"]) * active
+
+    for d, dd in side_deltas.items():
+        opt.side_effect_days += max(0.0, net.lost(d, dd) - net.lost(d))
+    opt.recovered_days = net.lost(key) - net.lost(key, delta)
+    opt._delta, opt._side = delta, side_deltas
+    opt.name = (HYBRID if k > 0 and incentive > 0 else HAUL_ONLY if k > 0
+                else PRICING if incentive > 0 else DO_NOTHING)
+    return opt
+
+
+def _apply(net: _Network, key, opt: Option) -> None:
+    net.rows[key]["delta"] = opt._delta
+    for d, dd in opt._side.items():
+        net.rows[d]["delta"] = dd
+    for b, per_day in opt.redirected_from.items():
+        net.rows[(b, key[1])]["pool"] -= per_day
+
+
+def plan_rebalancing(fleet: pd.DataFrame, a: Assumptions | None = None) -> Plan:
+    a = a or Assumptions()
+    haul = a.haul or HAUL
+    valid, flags = _validate(fleet)
+    net = _Network(valid, a)
+    plan = Plan(excluded=flags, assumptions=a)
+    before = {k: net.path(k) for k in net.rows}
+
+    at_risk = sorted(((net.lost(k) * s["value"], k) for k, s in net.rows.items() if net.lost(k) > 1e-9),
+                     reverse=True)
+    incentives = [i for i in a.incentive_levels if i <= a.max_incentive]
+    for _, key in at_risk:
+        lost_now = net.lost(key)
+        if lost_now <= 1e-9:
+            continue
+        shortfall = math.ceil(float(np.max(net.rows[key]["demand"] - net.path(key))) - 1e-9)
+        best = {n: None for n in OPTION_NAMES}
+        for k in range(0, max(0, shortfall) + 1):
+            for i in incentives:
+                opt = _evaluate(net, key, k, i, a, haul)
+                if opt is None:
                     continue
-                gain = _p_demand_exceeds(fleet[dst], rd.forecast_daily_demand, sd(rd)) \
-                    * rd.rate_per_day * a.horizon_days
-                cost = transfer_cost(rs, rd, a.per_km_cost, a.fixed_move_cost)
-                m = Move(src, dst, round(gain, 2), round(loss, 2), cost)
-                if best is None or m.net > best.net:
-                    best = m
-        if best is None or best.net < a.min_net_per_move:
-            break
-        plan.moves.append(best)
-        fleet[best.from_id] -= 1
-        fleet[best.to_id] += 1
+                if best[opt.name] is None or opt.net > best[opt.name].net:
+                    best[opt.name] = opt
+        chosen = best[DO_NOTHING]
+        for n in (HAUL_ONLY, PRICING, HYBRID):
+            o = best[n]
+            if o is not None and o.net > a.min_net_value and o.net > chosen.net:
+                chosen = o
+        if chosen.name != DO_NOTHING:
+            _apply(net, key, chosen)
+        s = net.rows[key]
+        plan.decisions.append(Decision(key[0], key[1], lost_now, lost_now * s["value"], best, chosen))
+
+    out = []
+    for k, s in net.rows.items():
+        b, after = before[k], net.path(k)
+        out.append(dict(
+            branch_id=k[0], truck_class=k[1], rental_day_value=s["value"],
+            lost_before=lost_days(b, s["demand"]), lost_after=lost_days(after, s["demand"]),
+            idle_before=idle_days(b, s["demand"]), idle_after=idle_days(after, s["demand"]),
+            served_before=float(np.minimum(b, s["demand"]).sum()),
+            served_after=float(np.minimum(after, s["demand"]).sum()),
+        ))
+    plan.rows = pd.DataFrame(out)
     return plan
 
 
-def summarize(plan: Plan) -> pd.DataFrame:
-    """Group single-vehicle moves into lanes (A -> B: n vehicles)."""
-    if not plan.moves:
-        return pd.DataFrame(columns=["from", "to", "vehicles", "gain", "loss", "cost", "net"])
-    df = pd.DataFrame(
-        [dict(**{"from": m.from_id, "to": m.to_id}, gain=m.gain, loss=m.loss, cost=m.cost, net=m.net)
-         for m in plan.moves]
-    )
-    out = df.groupby(["from", "to"], as_index=False).agg(
-        vehicles=("net", "size"), gain=("gain", "sum"), loss=("loss", "sum"),
-        cost=("cost", "sum"), net=("net", "sum"))
-    return out.sort_values("net", ascending=False).reset_index(drop=True)
+# ---------------------------------------------------------------- views
+
+def options_table(plan: Plan) -> pd.DataFrame:
+    """One row per imbalance with the four options side by side."""
+    recs = []
+    for d in plan.decisions:
+        r = dict(branch=d.branch_id, truck_class=d.truck_class, lost_days=round(d.lost_days, 1),
+                 value_at_risk=round(d.value_at_risk), recommended=d.chosen.name,
+                 net=round(d.chosen.net),
+                 cost_per_recovered_day=(round(d.chosen.cost_per_recovered_day, 1)
+                                         if d.chosen.cost_per_recovered_day is not None else None))
+        for n in (HAUL_ONLY, PRICING, HYBRID):
+            o = d.options[n]
+            r[f"net_{n}"] = round(o.net) if o is not None else None
+        recs.append(r)
+    return pd.DataFrame(recs)
 
 
-def branch_impact(branches: pd.DataFrame, plan: Plan) -> pd.DataFrame:
-    """Per-branch view, so each branch manager sees what the plan does to them."""
-    imp = branches[["branch_id", "name", "fleet"]].copy()
-    imp["vehicles_in"] = imp.branch_id.map(lambda b: sum(m.to_id == b for m in plan.moves))
-    imp["vehicles_out"] = imp.branch_id.map(lambda b: sum(m.from_id == b for m in plan.moves))
-    imp["revenue_change"] = imp.branch_id.map(
-        lambda b: sum(m.gain for m in plan.moves if m.to_id == b)
-        - sum(m.loss for m in plan.moves if m.from_id == b))
-    imp["fleet_after"] = imp.fleet + imp.vehicles_in - imp.vehicles_out
-    return imp
+def branch_scorecard(plan: Plan, network_credit: bool) -> pd.DataFrame:
+    """What the plan does to each branch's own numbers.
+
+    Revenue = rental days served x rental-day value. A return incentive is a discount at the
+    receiving branch, so it comes out of that branch's revenue. Haul cost sits with HQ.
+    With network_credit, branches whose trucks were hauled or redirected away are credited
+    credit_share of the value those trucks recovered, paid by the receiving branch: an internal
+    transfer, so the network total is unchanged.
+    """
+    a = plan.assumptions or Assumptions()
+    rows = plan.rows.assign(rev_before=lambda x: x.served_before * x.rental_day_value,
+                            rev_after=lambda x: x.served_after * x.rental_day_value)
+    sc = rows.groupby("branch_id", sort=False).agg(
+        lost_days_before=("lost_before", "sum"), lost_days_after=("lost_after", "sum"),
+        revenue_before=("rev_before", "sum"), revenue_after=("rev_after", "sum")).reset_index()
+    for col in ("trucks_hauled_out", "trucks_hauled_in", "incentive_cost", "network_credit"):
+        sc[col] = 0.0
+    idx = {b: i for i, b in enumerate(sc.branch_id)}
+    h = a.horizon_days
+    for d in plan.actions:
+        o = d.chosen
+        sc.loc[idx[o.target], "incentive_cost"] += o.incentive_cost
+        sc.loc[idx[o.target], "trucks_hauled_in"] += o.trucks_hauled
+        weights = {}
+        for b, k, _, _ in o.haul_from:
+            sc.loc[idx[b], "trucks_hauled_out"] += k
+            weights[b] = weights.get(b, 0.0) + k * max(0, h - o.lead_days)
+        for b, per_day in o.redirected_from.items():
+            weights[b] = weights.get(b, 0.0) + per_day * max(0, h - a.pricing_start_day)
+        total = sum(weights.values())
+        if network_credit and total > 0:
+            pot = a.credit_share * o.recovered_value
+            for b, w in weights.items():
+                sc.loc[idx[b], "network_credit"] += pot * w / total
+            sc.loc[idx[o.target], "network_credit"] -= pot
+    sc["score_change"] = (sc.revenue_after - sc.revenue_before - sc.incentive_cost + sc.network_credit)
+    return sc.round(1)
+
+
+if __name__ == "__main__":
+    from data import SCENARIOS, make_fleet
+    pd.set_option("display.width", 200)
+    pd.set_option("display.max_columns", 30)
+    for sc in SCENARIOS:
+        p = plan_rebalancing(make_fleet(sc))
+        print(f"\n=== {sc}: {len(p.actions)} action(s), total net ${p.total_net:,.0f}")
+        for f in p.excluded:
+            print("  FLAG", f)
+        if p.decisions:
+            print(options_table(p).to_string(index=False))
+        for d in p.decisions:
+            print(f"  {d.branch_id} {d.truck_class}: {d.chosen.reason()}")
+        print(branch_scorecard(p, network_credit=True).to_string(index=False))
