@@ -143,9 +143,6 @@ if plan.decisions:
 
 # ---------------------------------------------------------------- 4. who it affects
 st.subheader("4. Who it affects")
-st.caption("Each branch's own numbers. A return incentive is a discount at the receiving branch; haul "
-           "cost sits with HQ. The credit is an internal transfer: it changes who gets credit, "
-           "not the company total.")
 s_with = branch_scorecard(plan, network_credit=True)
 s_without = branch_scorecard(plan, network_credit=False)
 missing = sorted(set(fleet.branch_id) - set(s_with.branch_id))
@@ -160,6 +157,39 @@ card = pd.DataFrame({
     "Score, no credit": s_without.score_change,
     "Score, with credit": s_with.score_change,
 })
+
+
+def _utilization_caption(card: pd.DataFrame, plan, names: dict) -> str:
+    """Section 4 caption, built from the live scorecard so it stays true for any scenario."""
+    if not plan.actions:
+        return "No trucks move and no prices change, so no branch's numbers change."
+    pct = "{:.0%}".format
+    def change(r):
+        return f"{names[r.Branch]} {pct(r['Util. before'])} \u2192 {pct(r['Util. after'])}"
+    donors = {b for d in plan.actions for b, *_ in d.chosen.haul_from}
+    donors |= {b for d in plan.actions for b in d.chosen.redirected_from}
+    donors -= {d.branch_id for d in plan.actions}
+    dc = card[card.Branch.isin(donors)].assign(gain=lambda x: x["Util. after"] - x["Util. before"])
+    dc = dc[dc.gain > 0.005].nlargest(2, "gain").sort_index()   # biggest two, in branch order
+    rc = card[card.Branch.isin({d.branch_id for d in plan.actions})].assign(
+        drop=lambda x: x["Util. before"] - x["Util. after"])
+    rc = rc[rc["drop"] > 0.005].nlargest(1, "drop")
+    parts = []
+    if not dc.empty:
+        lost = card[card.Branch.isin(donors)]["Revenue change"].clip(upper=0).abs().sum()
+        parts.append(f"Giving up idle trucks costs donor branches ${lost:,.0f} in projected revenue and raises "
+                     f"their utilization ({', '.join(change(r) for _, r in dc.iterrows())}).")
+    if not rc.empty:
+        r = rc.iloc[0]
+        parts.append(f"The branch that looks worse on utilization is the one being fixed: {names[r.Branch]} "
+                     f"drops {pct(r['Util. before'])} \u2192 {pct(r['Util. after'])} because it stops running "
+                     f"out of trucks. Utilization alone rewards running short.")
+    parts.append("Measure branches on rental days served, plus a credit for trucks they give up, "
+                 "and the plan works for every branch.")
+    return " ".join(parts)
+
+
+st.caption(_utilization_caption(card, plan, dict(zip(fleet.branch_id, fleet.name))))
 active = "Score, with credit" if network_credit else "Score, no credit"
 st.dataframe(
     card.style.format({"Trucks out": "{:.0f}", "Trucks in": "{:.0f}", "Util. before": "{:.0%}",
