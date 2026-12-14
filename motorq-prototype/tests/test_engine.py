@@ -57,6 +57,34 @@ def test_balanced_does_nothing():
     assert plan.actions == [] and plan.total_net == 0
 
 
+def test_no_feasible_option_is_labelled_and_explained():
+    """Chronic drain at 15 miles: University box trucks have no spare trucks left to haul and no
+    surplus branch in range, so every option except doing nothing is impossible."""
+    from engine import options_table
+    plan = _plan("chronic_drain")
+    d = next(d for d in plan.decisions if (d.branch_id, d.truck_class) == ("UNI", "box"))
+    assert d.none_feasible and d.chosen.name == DO_NOTHING
+    assert d.recommended == "none feasible"
+    assert d.reason() == ("No feasible option: no spare trucks left and no surplus branch within 15 miles. "
+                          "Moving existing trucks can't fix this; it needs directional pricing or more "
+                          "trucks here.")
+    t = options_table(plan).set_index(["branch", "truck_class"])
+    assert t.loc[("UNI", "box"), "recommended"] == "none feasible"
+    assert (t.drop(index=("UNI", "box")).recommended != "none feasible").all()
+
+
+def test_options_that_lose_money_keep_the_do_nothing_wording():
+    haul = copy.deepcopy(HAUL)
+    for mode in haul.values():
+        mode["fixed"] = 100_000.0
+    plan = _plan("chronic_drain", elasticity_per_dollar=0.0, haul=haul, max_redirect_miles=50)
+    feasible = [d for d in plan.decisions if not d.none_feasible]
+    assert feasible
+    for d in feasible:
+        assert d.recommended == DO_NOTHING
+        assert d.reason() == "Do nothing: no option recovers more value than it costs."
+
+
 def test_expensive_haul_and_no_price_response_does_nothing():
     haul = copy.deepcopy(HAUL)
     for mode in haul.values():

@@ -139,6 +139,23 @@ class Decision:
     options: dict             # option name -> best Option of that type (or None)
     chosen: Option
     notes: dict = field(default_factory=dict)   # option name -> why it is not feasible ("n/a")
+    blockers: dict = field(default_factory=dict)  # haul / pricing -> same reason, in full words
+
+    @property
+    def none_feasible(self) -> bool:
+        """Every option except doing nothing is impossible (not just unprofitable)."""
+        return all(self.options[n] is None for n in (HAUL_ONLY, PRICING, HYBRID))
+
+    @property
+    def recommended(self) -> str:
+        return "none feasible" if self.none_feasible else self.chosen.name
+
+    def reason(self) -> str:
+        if self.none_feasible:
+            why = " and ".join(self.blockers[n] for n in (HAUL_ONLY, PRICING) if n in self.blockers)
+            return (f"No feasible option: {why}. Moving existing trucks can't fix this; "
+                    f"it needs directional pricing or more trucks here.")
+        return self.chosen.reason()
 
 
 @dataclass
@@ -339,13 +356,17 @@ def plan_rebalancing(fleet: pd.DataFrame, a: Assumptions | None = None) -> Plan:
                     continue
                 if best[opt.name] is None or opt.net > best[opt.name].net:
                     best[opt.name] = opt
-        notes = {}
+        notes, blockers = {}, {}
         blocker = _pricing_blocker(net, key, a)
         if blocker:
             notes[PRICING] = notes[HYBRID] = blocker
+            blockers[PRICING] = (f"no surplus branch within {a.max_redirect_miles:g} miles"
+                                 if blocker.startswith("no surplus") else
+                                 "nearby surplus returns already redirected elsewhere")
         if best[HAUL_ONLY] is None:
             notes[HAUL_ONLY] = "no spare trucks at donors"
             notes.setdefault(HYBRID, notes[HAUL_ONLY])
+            blockers[HAUL_ONLY] = "no spare trucks left"
         chosen = best[DO_NOTHING]
         for n in (HAUL_ONLY, PRICING, HYBRID):
             o = best[n]
@@ -354,7 +375,8 @@ def plan_rebalancing(fleet: pd.DataFrame, a: Assumptions | None = None) -> Plan:
         if chosen.name != DO_NOTHING:
             _apply(net, key, chosen)
         s = net.rows[key]
-        plan.decisions.append(Decision(key[0], key[1], lost_now, lost_now * s["value"], best, chosen, notes))
+        plan.decisions.append(Decision(key[0], key[1], lost_now, lost_now * s["value"], best, chosen,
+                                       notes, blockers))
 
     out = []
     for k, s in net.rows.items():
@@ -379,7 +401,7 @@ def options_table(plan: Plan) -> pd.DataFrame:
     recs = []
     for d in plan.decisions:
         r = dict(branch=d.branch_id, truck_class=d.truck_class, lost_days=round(d.lost_days, 1),
-                 value_at_risk=round(d.value_at_risk), recommended=d.chosen.name,
+                 value_at_risk=round(d.value_at_risk), recommended=d.recommended,
                  net=round(d.chosen.net),
                  cost_per_recovered_day=(round(d.chosen.cost_per_recovered_day, 1)
                                          if d.chosen.cost_per_recovered_day is not None else None))
@@ -484,5 +506,5 @@ if __name__ == "__main__":
         if p.decisions:
             print(options_table(p).to_string(index=False))
         for d in p.decisions:
-            print(f"  {d.branch_id} {d.truck_class}: {d.chosen.reason()}")
+            print(f"  {d.branch_id} {d.truck_class}: {d.reason()}")
         print(branch_scorecard(p, network_credit=True).to_string(index=False))

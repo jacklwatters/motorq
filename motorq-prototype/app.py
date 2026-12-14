@@ -141,7 +141,8 @@ if not opts.empty:
     })
 
     def _highlight(r):
-        return ["background-color: rgba(46,160,67,0.25)" if c == r.recommended else "" for c in r.index]
+        pick = "do nothing" if r.recommended == "none feasible" else r.recommended  # what happens
+        return ["background-color: rgba(46,160,67,0.25)" if c == pick else "" for c in r.index]
 
     money_cols = ["at risk", "cost / recovered day", *options]
     st.dataframe(show.style.apply(_highlight, axis=1).set_properties(subset=money_cols,
@@ -156,7 +157,7 @@ if not opts.empty:
 st.subheader("3. Why")
 for d in plan.decisions:
     st.markdown(md(f"**{d.branch_id} {d.truck_class}** ({d.lost_days:.1f} lost days, "
-                   f"{money.format(d.value_at_risk)} at risk): {d.chosen.reason()}"))
+                   f"{money.format(d.value_at_risk)} at risk): {d.reason()}"))
 if plan.decisions:
     keys = {f"{d.branch_id} {d.truck_class}": (d.branch_id, d.truck_class) for d in plan.decisions}
     pick = st.selectbox("Stock projection for", list(keys))
