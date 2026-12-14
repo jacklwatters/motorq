@@ -16,7 +16,7 @@ Model (mean-based, explainable line by line):
   Pricing at incentive $i per one-way return to the short branch:
     redirect_rate = min(max_redirect, elasticity * i)
     redirected trucks/day = redirect_rate * one-way returns landing at SURPLUS branches
-    (same class); effect starts on pricing_start_day.
+    (same class) within max_redirect_miles of the short branch; effect starts on pricing_start_day.
     incentive cost = i * redirected/day * active days
                    + leakage: i * returns that would have come here anyway * active days
   net = recovered days * rental-day value - haul cost - incentive cost
@@ -49,6 +49,7 @@ class Assumptions:
     incentive_levels: tuple = (0, 10, 20, 30, 40)
     max_incentive: float = 40.0
     pricing_start_day: int = 2            # time to publish the price and for renters to react
+    max_redirect_miles: float = 15.0      # renters only detour to a branch this close to where they were going
     min_net_value: float = 0.0            # an option must beat doing nothing by at least this
     rental_day_value: dict | None = None  # override per class, e.g. {"box": 120}
     haul: dict | None = None              # override data.HAUL
@@ -137,6 +138,7 @@ class Decision:
     value_at_risk: float
     options: dict             # option name -> best Option of that type (or None)
     chosen: Option
+    notes: dict = field(default_factory=dict)   # option name -> why it is not feasible ("n/a")
 
 
 @dataclass
@@ -230,13 +232,25 @@ def _validate(fleet: pd.DataFrame) -> tuple[pd.DataFrame, list]:
     return fleet[~bad].reset_index(drop=True), flags
 
 
+def _pricing_blocker(net: _Network, key, a: Assumptions) -> str | None:
+    """Why pricing can't redirect anything to this branch, or None if it can."""
+    near = [d for d, sd in net.rows.items()
+            if d[1] == key[1] and d != key and sd["row"].net_one_way_flow > 0
+            and net.miles(key, d) <= a.max_redirect_miles]
+    if not near:
+        return f"no surplus branch within {a.max_redirect_miles:g} miles"
+    if all(net.rows[d]["pool"] <= 1e-9 for d in near):
+        return "nearby surplus returns already redirected to another shortage"
+    return None
+
+
 def _evaluate(net: _Network, key, k: int, incentive: float, a: Assumptions, haul: dict) -> Option | None:
     branch, cls = key
     s = net.rows[key]
     h = net.h
     opt = Option(name="", truck_class=cls, target=branch, value_per_day=s["value"], incentive=incentive)
     delta = s["delta"].copy()
-    side_before, side_deltas = {}, {}
+    side_deltas = {}
 
     # Haul: nearest donors first, each only up to its spare trucks.
     if k > 0:
@@ -266,11 +280,15 @@ def _evaluate(net: _Network, key, k: int, incentive: float, a: Assumptions, haul
     # Pricing: redirect a share of one-way returns that would land at surplus branches.
     start = min(a.pricing_start_day, h)
     active = h - start
+    if incentive > 0 and _pricing_blocker(net, key, a):
+        return None  # nothing to redirect: pricing would only pay leakage, so it is not an option
     if incentive > 0 and active > 0:
         opt.redirect_rate = min(a.max_redirect_rate, a.elasticity_per_dollar * incentive)
         for d, sd in net.rows.items():
             if d[1] != cls or d == key or sd["pool"] <= 0:
                 continue
+            if net.miles(key, d) > a.max_redirect_miles:
+                continue  # too far: a renter won't return 20+ miles from where they're going
             per_day = opt.redirect_rate * sd["pool"]
             opt.redirected_from[d[0]] = per_day
             dd = side_deltas.get(d, sd["delta"].copy())
@@ -321,6 +339,13 @@ def plan_rebalancing(fleet: pd.DataFrame, a: Assumptions | None = None) -> Plan:
                     continue
                 if best[opt.name] is None or opt.net > best[opt.name].net:
                     best[opt.name] = opt
+        notes = {}
+        blocker = _pricing_blocker(net, key, a)
+        if blocker:
+            notes[PRICING] = notes[HYBRID] = blocker
+        if best[HAUL_ONLY] is None:
+            notes[HAUL_ONLY] = "no spare trucks left at any donor"
+            notes.setdefault(HYBRID, notes[HAUL_ONLY])
         chosen = best[DO_NOTHING]
         for n in (HAUL_ONLY, PRICING, HYBRID):
             o = best[n]
@@ -329,7 +354,7 @@ def plan_rebalancing(fleet: pd.DataFrame, a: Assumptions | None = None) -> Plan:
         if chosen.name != DO_NOTHING:
             _apply(net, key, chosen)
         s = net.rows[key]
-        plan.decisions.append(Decision(key[0], key[1], lost_now, lost_now * s["value"], best, chosen))
+        plan.decisions.append(Decision(key[0], key[1], lost_now, lost_now * s["value"], best, chosen, notes))
 
     out = []
     for k, s in net.rows.items():
@@ -361,6 +386,11 @@ def options_table(plan: Plan) -> pd.DataFrame:
         for n in (HAUL_ONLY, PRICING, HYBRID):
             o = d.options[n]
             r[f"net_{n}"] = round(o.net) if o is not None else None
+        reasons = {}
+        for n in (HAUL_ONLY, PRICING, HYBRID):
+            if d.options[n] is None and n in d.notes:
+                reasons.setdefault(d.notes[n], []).append(n)
+        r["not_available"] = "; ".join(f"{', '.join(ns)}: {why}" for why, ns in reasons.items())
         recs.append(r)
     return pd.DataFrame(recs)
 
@@ -413,13 +443,44 @@ def branch_scorecard(plan: Plan, network_credit: bool) -> pd.DataFrame:
                               utilization_after=sc.utilization_after.round(3))
 
 
+def sensitivity(scenario: str, miles_values, base: Assumptions | None = None) -> pd.DataFrame:
+    """Total net and option mix for a scenario at several redirect-distance limits."""
+    from dataclasses import replace
+
+    from data import make_fleet
+    base = base or Assumptions()
+    out = []
+    for m in miles_values:
+        p = plan_rebalancing(make_fleet(scenario), replace(base, max_redirect_miles=m))
+        counts = {n: sum(d.chosen.name == n for d in p.decisions) for n in OPTION_NAMES}
+        r = p.rows
+        out.append(dict(max_redirect_miles=m, total_net=round(p.total_net),
+                        lost_days_recovered=round(float((r.lost_before - r.lost_after).sum()), 1),
+                        **counts,
+                        mix=", ".join(f"{d.branch_id} {d.truck_class}: {d.chosen.name}" for d in p.decisions)))
+    return pd.DataFrame(out)
+
+
 if __name__ == "__main__":
+    import argparse
+
     from data import SCENARIOS, make_fleet
-    pd.set_option("display.width", 200)
+    ap = argparse.ArgumentParser(description="Print the rebalancing plan for every scenario.")
+    ap.add_argument("--miles", type=float, default=Assumptions.max_redirect_miles,
+                    help="max redirect distance in miles (default %(default)s)")
+    ap.add_argument("--sensitivity", type=float, nargs="+", metavar="MILES",
+                    help="instead: chronic_drain total net and option mix at each of these distances")
+    args = ap.parse_args()
+    pd.set_option("display.width", 250)
     pd.set_option("display.max_columns", 30)
+    pd.set_option("display.max_colwidth", 120)
+    if args.sensitivity:
+        print(sensitivity("chronic_drain", args.sensitivity).to_string(index=False))
+        raise SystemExit
     for sc in SCENARIOS:
-        p = plan_rebalancing(make_fleet(sc))
-        print(f"\n=== {sc}: {len(p.actions)} action(s), total net ${p.total_net:,.0f}")
+        p = plan_rebalancing(make_fleet(sc), Assumptions(max_redirect_miles=args.miles))
+        print(f"\n=== {sc} (max redirect {args.miles:g} mi): {len(p.actions)} action(s), "
+              f"total net ${p.total_net:,.0f}")
         for f in p.excluded:
             print("  FLAG", f)
         if p.decisions:

@@ -9,7 +9,7 @@ import plotly.express as px
 import plotly.graph_objects as go
 import streamlit as st
 
-from data import CLASSES, HAUL, RENTAL_DAY_VALUE, SCENARIOS, make_fleet
+from data import CLASSES, COMPLETE_DATA_VERSION, HAUL, RENTAL_DAY_VALUE, SCENARIOS, make_fleet
 from engine import (DO_NOTHING, HAUL_ONLY, HYBRID, PRICING, Assumptions, branch_scorecard,
                     options_table, plan_rebalancing)
 
@@ -51,6 +51,9 @@ with st.sidebar:
                                 "one-way renters headed to oversupplied branches.") / 100
     max_redirect = st.slider("Cap on share redirected (%)", 0, 100, 40, 5) / 100
     max_incentive = st.select_slider("Max incentive per return ($)", [0, 10, 20, 30, 40], 40)
+    max_redirect_miles = st.slider("Max redirect distance (miles)", 0, 50, 15, 1,
+                                   help="ASSUMPTION. Only one-way renters headed to an oversupplied branch "
+                                        "within this distance of the short branch can be redirected.")
 
     st.header("Branch incentives")
     network_credit = st.toggle("Credit donating branches", value=True,
@@ -59,7 +62,7 @@ with st.sidebar:
     credit_share = st.slider("Share of recovered value credited (%)", 0, 100, 50, 5) / 100
 
 a = Assumptions(horizon_days=horizon, elasticity_per_dollar=elasticity, max_redirect_rate=max_redirect,
-                max_incentive=max_incentive, rental_day_value=values, haul=haul, credit_share=credit_share)
+                max_incentive=max_incentive, max_redirect_miles=max_redirect_miles, rental_day_value=values, haul=haul, credit_share=credit_share)
 fleet = make_fleet(scenario)
 plan = plan_rebalancing(fleet, a)
 rows = plan.rows
@@ -89,6 +92,16 @@ with st.expander("Net one-way flow (trucks/day, + piling up / - draining)"):
     st.dataframe(flows, width="stretch")
 for flag in plan.excluded:
     st.warning(flag)
+if scenario in COMPLETE_DATA_VERSION:
+    full = plan_rebalancing(make_fleet(COMPLETE_DATA_VERSION[scenario]), a)
+    gap = full.total_net - plan.total_net
+    m1, m2, m3 = st.columns(3)
+    m1.metric("Net with full data", money.format(full.total_net))
+    m2.metric("Net with the feed missing", money.format(plan.total_net))
+    m3.metric("Cost of the missing feed", money.format(gap))
+    st.caption("Same network and assumptions, with and without the broken feed. The branch can't be "
+               "planned or used as a donor until someone reviews it, so the plan loses its trucks. "
+               "This is what fixing the feed is worth over the planning horizon.")
 
 # ---------------------------------------------------------------- 2. what to do
 st.subheader("2. What to do")
@@ -107,7 +120,8 @@ if not opts.empty:
     show = opts.rename(columns={
         "truck_class": "class", "lost_days": "lost days", "value_at_risk": "at risk",
         "net": "net (chosen)", "cost_per_recovered_day": "cost / recovered day",
-        f"net_{HAUL_ONLY}": "net: haul", f"net_{PRICING}": "net: pricing", f"net_{HYBRID}": "net: both"})
+        f"net_{HAUL_ONLY}": "net: haul", f"net_{PRICING}": "net: pricing", f"net_{HYBRID}": "net: both",
+        "not_available": "why n/a"})
     show.insert(5, "net: do nothing", 0)
 
     def _highlight(r):
@@ -120,7 +134,7 @@ if not opts.empty:
         | {"cost / recovered day": money, "lost days": "{:.1f}"}, na_rep="n/a"),
         width="stretch", hide_index=True)
     st.caption("Four options side by side for each shortage; the recommended one is highlighted. "
-               "'n/a' means the option is not feasible (e.g. no spare trucks nearby).")
+               "'n/a' means the option is not feasible; 'why n/a' says why.")
 
 # ---------------------------------------------------------------- 3. why
 st.subheader("3. Why")

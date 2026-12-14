@@ -22,6 +22,8 @@ import numpy as np
 import pandas as pd
 
 SCENARIOS = ["chronic_drain", "acute_spike", "balanced", "missing_data"]
+# Scenarios with a broken feed -> the same network with complete data (for "cost of the missing feed")
+COMPLETE_DATA_VERSION = {"missing_data": "chronic_drain"}
 CLASSES = ["pickup", "box", "moving"]
 
 # Value of one rental day by class (USD)

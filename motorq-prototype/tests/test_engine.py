@@ -32,10 +32,18 @@ def test_projection_applies_arrivals_on_their_day():
 
 # ---------------------------------------------------------------- scenario behaviour
 
-def test_chronic_drain_prefers_pricing_or_hybrid():
+def test_chronic_drain_hauls_when_no_surplus_branch_is_close_enough():
+    """Default 15 miles: the surplus branches are 16-41 miles away, so pricing can't redirect
+    anyone and every action is a haul."""
     plan = _plan("chronic_drain")
     assert plan.actions
-    assert all(d.chosen.name in (PRICING, HYBRID) for d in plan.actions)
+    assert all(d.chosen.name == HAUL_ONLY for d in plan.actions)
+    assert all(d.options[PRICING] is None for d in plan.decisions)
+
+
+def test_chronic_drain_uses_pricing_when_surplus_branches_are_in_range():
+    plan = _plan("chronic_drain", max_redirect_miles=50)
+    assert any(d.chosen.name in (PRICING, HYBRID) for d in plan.actions)
 
 
 def test_acute_spike_prefers_haul():
@@ -72,6 +80,18 @@ def test_donor_and_surplus_branches_never_go_short(scenario):
         assert d.chosen.side_effect_days == pytest.approx(0)
 
 
+@pytest.mark.parametrize("miles", [15, 50])
+@pytest.mark.parametrize("scenario", SCENARIOS)
+def test_haul_donors_never_end_with_more_lost_days(scenario, miles):
+    plan = _plan(scenario, max_redirect_miles=miles)
+    rows = plan.rows.set_index(["branch_id", "truck_class"])
+    donors = {(b, d.truck_class) for d in plan.actions for b, *_ in d.chosen.haul_from}
+    if scenario == "acute_spike":
+        assert donors, "acute spike should haul, so this test checks something"
+    for key in donors:
+        assert rows.loc[key, "lost_after"] <= rows.loc[key, "lost_before"] + 1e-9
+
+
 @pytest.mark.parametrize("scenario", SCENARIOS)
 def test_haul_never_takes_more_than_a_donor_can_spare(scenario):
     """Checked for every option considered, not just the chosen one: the spare-truck rule
@@ -86,8 +106,23 @@ def test_haul_never_takes_more_than_a_donor_can_spare(scenario):
                 assert k <= int(np.floor(np.min(path - r.daily_demand) + 1e-9))
 
 
+@pytest.mark.parametrize("limit", [0, 15, 20, 30, 100])
+def test_redirects_only_come_from_branches_within_distance_limit(limit):
+    fleet = make_fleet("chronic_drain")
+    xy = {r.branch_id: (r.x_miles, r.y_miles) for _, r in fleet.iterrows()}
+    plan = plan_rebalancing(fleet, Assumptions(max_redirect_miles=limit))
+    for d in plan.decisions:
+        for o in d.options.values():
+            for b in (o.redirected_from if o else {}):
+                (x1, y1), (x2, y2) = xy[d.branch_id], xy[b]
+                assert np.hypot(x1 - x2, y1 - y2) <= limit
+    if limit == 0:
+        assert all(o is None or not o.redirected_from for d in plan.decisions for o in d.options.values())
+
+
 def test_redirect_pool_is_not_double_counted():
-    plan = _plan("chronic_drain")
+    plan = _plan("chronic_drain", max_redirect_miles=50)
+    assert any(d.chosen.redirected_from for d in plan.actions)
     fleet = make_fleet("chronic_drain")
     for cls in ("pickup", "box", "moving"):
         for b in ("NOR", "EXR"):
@@ -121,7 +156,7 @@ def test_net_is_recovered_value_minus_all_costs(scenario):
 
 
 def test_incentive_cost_includes_leakage():
-    a = Assumptions()
+    a = Assumptions(max_redirect_miles=50)
     plan = plan_rebalancing(make_fleet("chronic_drain"), a)
     d = next(d for d in plan.actions if d.chosen.incentive > 0)
     o = d.chosen
