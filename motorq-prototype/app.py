@@ -69,6 +69,12 @@ rows = plan.rows
 opts = options_table(plan)
 money = "${:,.0f}"
 
+
+def md(text: str) -> str:
+    """Escape $ so Streamlit markdown doesn't render text between two dollar amounts as LaTeX math."""
+    return text.replace("$", "\\$")
+
+
 # ---------------------------------------------------------------- 1. what's happening
 st.subheader("1. What's happening")
 at_risk = float((rows.lost_before * rows.rental_day_value).sum())
@@ -106,10 +112,10 @@ if scenario in COMPLETE_DATA_VERSION:
 # ---------------------------------------------------------------- 2. what to do
 st.subheader("2. What to do")
 if plan.actions:
-    st.success(f"{len(plan.actions)} action(s). Expected net value **{money.format(plan.total_net)}** over "
-               f"{horizon} days vs. doing nothing, recovering "
-               f"{(rows.lost_before - rows.lost_after).sum():,.0f} of {rows.lost_before.sum():,.0f} "
-               f"lost rental days.")
+    st.success(md(f"{len(plan.actions)} action(s). Expected net value **{money.format(plan.total_net)}** over "
+                  f"{horizon} days vs. doing nothing, recovering "
+                  f"{(rows.lost_before - rows.lost_after).sum():,.0f} of {rows.lost_before.sum():,.0f} "
+                  f"lost rental days."))
 elif plan.decisions:
     st.info("Recommendation: **do nothing**. Shortages exist, but no option recovers more than it costs "
             "under these assumptions.")
@@ -119,12 +125,17 @@ else:
 if not opts.empty:
     options = {"do nothing": None, "haul": f"net_{HAUL_ONLY}", "pricing": f"net_{PRICING}",
                "haul + pricing": f"net_{HYBRID}"}
+    def _cells(values) -> list:
+        """Money as text, 'n/a' where the option isn't feasible (Streamlit shows nulls as 'None')."""
+        nums = pd.to_numeric(pd.Series(values), errors="coerce")
+        return ["n/a" if pd.isna(v) else money.format(v) for v in nums]
+
     show = pd.DataFrame({
         "shortage": opts.branch + " " + opts.truck_class,
-        "at risk": opts.value_at_risk,
+        "at risk": _cells(opts.value_at_risk),
         "recommended": opts.recommended,
-        "cost / recovered day": pd.to_numeric(opts.cost_per_recovered_day, errors="coerce"),
-        **{name: (0.0 if col is None else pd.to_numeric(opts[col], errors="coerce"))
+        "cost / recovered day": _cells(opts.cost_per_recovered_day),
+        **{name: (_cells([0] * len(opts)) if col is None else _cells(opts[col]))
            for name, col in options.items()},
         "why n/a": opts.not_available,
     })
@@ -132,10 +143,11 @@ if not opts.empty:
     def _highlight(r):
         return ["background-color: rgba(46,160,67,0.25)" if c == r.recommended else "" for c in r.index]
 
-    st.dataframe(show.style.apply(_highlight, axis=1).format(
-        {c: money for c in ["at risk", "cost / recovered day", *options]}, na_rep="n/a"),
-        width="stretch", hide_index=True,
-        column_config={"why n/a": st.column_config.TextColumn(width="large")})
+    money_cols = ["at risk", "cost / recovered day", *options]
+    st.dataframe(show.style.apply(_highlight, axis=1).set_properties(subset=money_cols,
+                                                                    **{"text-align": "right"}),
+                 width="stretch", hide_index=True,
+                 column_config={"why n/a": st.column_config.TextColumn(width="large")})
     st.caption("Net value of each option vs. doing nothing; the recommended one is highlighted. "
                "'n/a' means the option is not feasible and 'why n/a' says why "
                "(haul + pricing is n/a whenever either part is).")
@@ -143,8 +155,8 @@ if not opts.empty:
 # ---------------------------------------------------------------- 3. why
 st.subheader("3. Why")
 for d in plan.decisions:
-    st.markdown(f"**{d.branch_id} {d.truck_class}** ({d.lost_days:.1f} lost days, "
-                f"{money.format(d.value_at_risk)} at risk): {d.chosen.reason()}")
+    st.markdown(md(f"**{d.branch_id} {d.truck_class}** ({d.lost_days:.1f} lost days, "
+                   f"{money.format(d.value_at_risk)} at risk): {d.chosen.reason()}"))
 if plan.decisions:
     keys = {f"{d.branch_id} {d.truck_class}": (d.branch_id, d.truck_class) for d in plan.decisions}
     pick = st.selectbox("Stock projection for", list(keys))
@@ -207,7 +219,7 @@ def _utilization_caption(card: pd.DataFrame, plan, names: dict) -> str:
     return " ".join(parts)
 
 
-st.caption(_utilization_caption(card, plan, dict(zip(fleet.branch_id, fleet.name))))
+st.caption(md(_utilization_caption(card, plan, dict(zip(fleet.branch_id, fleet.name)))))
 active = "Score, with credit" if network_credit else "Score, no credit"
 st.dataframe(
     card.style.format({"Trucks out": "{:.0f}", "Trucks in": "{:.0f}", "Util. before": "{:.0%}",
@@ -236,8 +248,9 @@ for d in plan.actions:
     labels[f"{d.branch_id} {d.truck_class}: {' + '.join(bits)} (net {money.format(o.net)})"] = d
 approved = st.multiselect("Approve actions", list(labels))
 if approved:
-    st.success(f"{len(approved)} action(s) approved, net {money.format(sum(labels[x].chosen.net for x in approved))}. "
-               "In production this would create haul orders and price changes for review; "
-               "this prototype executes nothing.")
+    st.success(md(f"{len(approved)} action(s) approved, net "
+                  f"{money.format(sum(labels[x].chosen.net for x in approved))}. "
+                  "In production this would create haul orders and price changes for review; "
+                  "this prototype executes nothing."))
 else:
     st.write("Nothing is executed without approval.")
