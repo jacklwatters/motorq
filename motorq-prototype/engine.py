@@ -144,6 +144,7 @@ class Plan:
     decisions: list = field(default_factory=list)
     excluded: list = field(default_factory=list)   # human-readable flags
     rows: pd.DataFrame | None = None               # per branch x class, before and after
+    paths: dict = field(default_factory=dict)      # (branch, class) -> demand, before, after arrays
     assumptions: Assumptions | None = None
 
     @property
@@ -333,6 +334,7 @@ def plan_rebalancing(fleet: pd.DataFrame, a: Assumptions | None = None) -> Plan:
     out = []
     for k, s in net.rows.items():
         b, after = before[k], net.path(k)
+        plan.paths[k] = dict(demand=s["demand"], before=b, after=after)
         out.append(dict(
             branch_id=k[0], truck_class=k[1], rental_day_value=s["value"],
             lost_before=lost_days(b, s["demand"]), lost_after=lost_days(after, s["demand"]),
