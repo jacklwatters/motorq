@@ -112,18 +112,20 @@ class Option:
             return "Do nothing: no option recovers more value than it costs."
         parts = []
         if self.haul_from:
+            n = self.trucks_hauled
+            noun = ("pickup" if self.truck_class == "pickup" else f"{self.truck_class} truck") + ("s" if n != 1 else "")
             src = ", ".join(f"{k} from {b} ({mi:.0f} mi)" for b, k, mi, _ in self.haul_from)
-            parts.append(f"haul {self.trucks_hauled} {self.truck_class} ({src}) for "
-                         f"${self.haul_cost:,.0f}, arriving day {self.lead_days}")
+            parts.append(f"haul {n} {noun} ({src}) for ${self.haul_cost:,.0f}, arriving day {self.lead_days}")
         if self.incentive > 0:
             src = "/".join(self.redirected_from) or "nowhere"
-            parts.append(f"${self.incentive:.0f} return incentive redirects "
+            parts.append(f"offer a ${self.incentive:.0f} return incentive, redirecting "
                          f"{self.redirected_per_day:.2f} trucks/day from {src} "
                          f"(${self.redirect_paid:,.0f} paid, plus ${self.leakage:,.0f} leakage "
                          f"to renters who would have returned here anyway)")
+        action = "; ".join(parts)
         cpd = self.cost_per_recovered_day
         side = f" - ${self.side_effect_value:,.0f} lost elsewhere" if self.side_effect_days > 1e-9 else ""
-        return (f"{self.name.capitalize()}: " + "; ".join(parts) + ". "
+        return (action[0].upper() + action[1:] + ". "
                 f"Recovers {self.recovered_days:.1f} rental days x ${self.value_per_day:,.0f} = "
                 f"${self.recovered_value:,.0f}, minus ${self.total_cost:,.0f} cost{side} = "
                 f"net ${self.net:,.0f} vs doing nothing"

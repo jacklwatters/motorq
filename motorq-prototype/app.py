@@ -231,8 +231,8 @@ st.dataframe(
 givers = card[((card["Trucks out"] > 0) | (card["Score, with credit"] > card["Score, no credit"]))
               & (card["Score, no credit"] <= 0)]
 if not givers.empty:
-    st.caption(f"Without a credit, {', '.join(givers.Branch)} give up trucks or returns and get nothing for "
-               f"it, so they have every reason to resist the plan. Highlighted column follows the sidebar toggle.")
+    st.caption("Without a credit, donor branches get nothing visible for helping. With it, each one shows a gain. "
+               "Highlighted column follows the sidebar toggle.")
 for b in missing:
     st.caption(f"{b}: not scored, data held for review.")
 
