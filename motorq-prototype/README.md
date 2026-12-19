@@ -18,7 +18,7 @@ redirected. About 120 lost days remain because the network runs out of spare tru
 python3 -m venv .venv && source .venv/bin/activate
 pip install -r requirements.txt
 streamlit run app.py                      # opens http://localhost:8501
-pytest -q                                 # 42 tests
+pytest -q                                 # 44 tests
 python engine.py                          # plain-text plan for all four scenarios
 python engine.py --miles 25               # same, with a different redirect distance limit
 python engine.py --sensitivity 15 25 50   # chronic drain: total net and option mix per distance
@@ -79,7 +79,7 @@ Results at the default assumptions (15-mile redirect limit):
 
 | Scenario | Recommendation | Net vs. do nothing (14 days) |
 | --- | --- | --- |
-| Chronic drain (city branches lose 1.5–3 trucks/day) | haul on 4 shortages; do nothing on University box trucks (no spare trucks left) | **$8,826** (recovers 95 of 216 lost days for $2,128) |
+| Chronic drain (city branches lose 1.5–3 trucks/day) | haul on 4 shortages; "none feasible" on University box trucks (no spare trucks left, no surplus branch within 15 miles) | **$8,826** (recovers 95 of 216 lost days for $2,128) |
 | Acute spike (move-out week at University District) | haul for both shortages; pricing n/a (nothing to redirect) | $3,694 (recovers all 37 lost days for $746) |
 | Balanced | do nothing | $0 |
 | Missing data (Lakeside's one-way feed down) | Lakeside held for review, never used as a donor | $7,845 (the missing feed costs $981) |
@@ -94,7 +94,9 @@ Results at the default assumptions (15-mile redirect limit):
   are handled in order of value at risk, and each decision uses up donor trucks and redirectable
   returns before the next is evaluated, so two shortages can't claim the same trucks.
 - **Infeasible is not the same as unprofitable.** When no oversupplied branch is in range, pricing
-  is shown as "n/a" with the reason, not as a small negative number.
+  is shown as "n/a" with the reason, not as a small negative number. When every option is n/a,
+  the shortage is labelled "none feasible" rather than "do nothing", because it needs
+  directional pricing or more trucks, not a decision to wait.
 - **UI (`app.py`): presentation only.** All assumptions are editable so the customer can
   stress-test them.
 - **Where AI fits:** not in the decision path. Its best use is around it: drafting the
@@ -102,7 +104,7 @@ Results at the default assumptions (15-mile redirect limit):
   changing them), answering "why this and not that?" in plain language, and pulling assumptions
   out of messy inputs (carrier invoices, branch notes) for a person to confirm. Not built in the
   time box. AI tools (Claude Code) were used to build the prototype.
-- **Tests (`tests/`):** 42 tests covering scenario behaviour at 15 and 50 miles, donor safety,
+- **Tests (`tests/`):** 44 tests covering scenario behaviour at 15 and 50 miles, donor safety,
   the redirect distance limit, no double-counting of redirected returns, the arithmetic of every
   option, donor utilization, and the credit being an internal transfer. I checked the tests
   catch deliberately introduced bugs.
